@@ -411,6 +411,9 @@ CREATE TABLE IF NOT EXISTS llm_profiles (
     -- LLM response header and idle read timeout in seconds: 0 = inherit server limits, -1 = no timeout, >0 = seconds.
     request_timeout_seconds INTEGER NOT NULL DEFAULT 0
         CHECK (request_timeout_seconds >= -1 AND request_timeout_seconds <= 86400),
+    -- Claude subscription (OAuth) auth mode. Default 'api_key' keeps existing behavior.
+    auth_mode TEXT NOT NULL DEFAULT 'api_key'
+        CHECK (auth_mode IN ('api_key','subscription')),
     -- Retry overrides: attempts 0=use global default / -1=disable / >0=use this value; interval 0=use default exponential backoff / >0=fixed milliseconds.
     -- The three groups correspond to connect retry, empty-response retry, and same-provider safe-window retry; see the ALTER comment below.
     retry_connect_attempts    INTEGER NOT NULL DEFAULT 0,
@@ -744,6 +747,18 @@ ON CONFLICT (task_id, asset_id) DO NOTHING;
 
 -- Ordered task-level LLM failover chain. A quota-exhausted entry is skipped
 -- until the user saves/resets the chain, which clears all failure state.
+-- Claude subscription (OAuth) auth mode; backfills old databases. Default 'api_key' keeps existing behavior.
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS auth_mode TEXT NOT NULL DEFAULT 'api_key'
+    CHECK (auth_mode IN ('api_key','subscription'));
+
+CREATE TABLE IF NOT EXISTS llm_oauth_tokens (
+    profile_id   BIGINT PRIMARY KEY REFERENCES llm_profiles(id) ON DELETE CASCADE,
+    access_token TEXT,
+    refresh_token TEXT,
+    expires_at   BIGINT NOT NULL DEFAULT 0,
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 CREATE TABLE IF NOT EXISTS task_llm_profiles (
     task_id          BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
     profile_id       BIGINT NOT NULL REFERENCES llm_profiles(id) ON DELETE CASCADE,

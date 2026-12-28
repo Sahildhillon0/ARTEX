@@ -270,7 +270,7 @@ func (s *Server) poolMember(p *db.LLMProfile, rank int, retry db.LLMRetryPolicy,
 	} else {
 		// A bound chat must not install a pending edit ahead of a reload.
 		cached, cfg, ok := s.providerForProfile(p.ID)
-		if !ok || cfg != want {
+		if !ok || cfg.Digest() != want.Digest() {
 			return nil
 		}
 		prov = cached

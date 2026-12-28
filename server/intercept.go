@@ -88,7 +88,7 @@ func (s *Server) judgeProvider(profileID int64) (llm.Provider, int64, error) {
 		return nil, profileID, fmt.Errorf("judge model profile %d is unavailable", profileID)
 	}
 	s.provCacheMu.Lock()
-	if e := s.provByProfile[profileID]; e != nil && e.cfg != fresh {
+	if e := s.provByProfile[profileID]; e != nil && e.cfg.Digest() != fresh.Digest() {
 		delete(s.provByProfile, profileID)
 	}
 	s.provCacheMu.Unlock()
@@ -96,7 +96,7 @@ func (s *Server) judgeProvider(profileID int64) (llm.Provider, int64, error) {
 	if !ok {
 		return nil, profileID, fmt.Errorf("judge model profile %d is unavailable", profileID)
 	}
-	if cfg != fresh {
+	if cfg.Digest() != fresh.Digest() {
 		return nil, profileID, fmt.Errorf("judge model profile %d changed while preparing the review", profileID)
 	}
 	return prov, profileID, nil

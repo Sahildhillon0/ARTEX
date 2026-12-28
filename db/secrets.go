@@ -80,6 +80,7 @@ var (
 	colLLMKey      = secretColumn{"llm_profiles", "api_key", false, ""}
 	colLLMProxy    = secretColumn{"llm_profiles", "proxy", false, ""} // may carry user:pass
 	colLLMHeaders  = secretColumn{"llm_profiles", "custom_headers", false, ""}
+	colLLMRefreshToken = secretColumn{"llm_profiles", "refresh_token", false, ""}
 	colMCPEnv      = secretColumn{"mcp_servers", "env", true, ""}
 	colCredPass    = secretColumn{"task_credentials", "password", false, ""}
 	colNotifConfig = secretColumn{"notification_channels", "config", true, ""}

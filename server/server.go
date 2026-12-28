@@ -644,6 +644,23 @@ func (s *Server) loadLLMConfig() (agent.Config, bool) {
 func (s *Server) profileConfig(p *db.LLMProfile) (agent.Config, bool) {
 	cfg, ok := configFromProfile(p)
 	s.applyProfileRetry(&cfg, p)
+	if p.AuthMode == "subscription" {
+		cfg.AnthropicSubscription = true
+		if pg := s.pg(nil); pg != nil {
+			if tok, _ := pg.GetLLMOAuthToken(context.Background(), p.ID); tok != nil {
+				cfg.APIKey = tok.AccessToken
+				cfg.AnthropicRefreshToken = tok.RefreshToken
+				cfg.AnthropicTokenExpiresAt = tok.ExpiresAt
+				cfg.AnthropicRefresh = func(ctx context.Context) (string, string, int64, error) {
+					// Refresh via Anthropic token endpoint.
+					return s.refreshAnthropicSubscription(ctx, p.ID, tok.RefreshToken)
+				}
+			}
+		}
+		if cfg.APIKey == "" {
+			ok = false
+		}
+	}
 	return cfg, ok
 }
 
@@ -821,7 +838,7 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	var profName string
 	if active != nil {
 		if current, ok := s.profileConfig(active); ok {
-			if current != cfg {
+			if current.Digest() != cfg.Digest() {
 				return errors.New("active profile changed during reload")
 			}
 			profs, err := s.activePoolProfiles(active)
@@ -1047,7 +1064,7 @@ func (s *Server) prepareProfileProvider(p *db.LLMProfile, cfg agent.Config) *pro
 	s.provCacheMu.Lock()
 	previous := s.provByProfile[p.ID]
 	s.provCacheMu.Unlock()
-	if previous != nil && previous.name == p.Name && previous.cfg == cfg {
+	if previous != nil && previous.name == p.Name && previous.cfg.Digest() == cfg.Digest() {
 		return previous
 	}
 	// Only the client is built from the guarded copy: the cached cfg stays equal
@@ -1429,6 +1446,8 @@ func (s *Server) apiRoutes() *apiMux {
 	// LLM multi-profile
 	s.handle(mux, "GET /api/llm/profiles", perm.Authenticated, s.pgListProfiles)
 	s.handle(mux, "POST /api/llm/profiles", perm.Authenticated, s.pgSaveProfile)
+	s.handle(mux, "POST /api/llm/oauth/anthropic/start", perm.Authenticated, s.pgAnthropicOAuthStart)
+	s.handle(mux, "POST /api/llm/oauth/anthropic/finish", perm.Authenticated, s.pgAnthropicOAuthFinish)
 	s.handle(mux, "DELETE /api/llm/profiles/{id}", perm.Authenticated, s.pgDeleteProfile)
 	s.handle(mux, "POST /api/llm/profiles/active", perm.Authenticated, s.pgActivateProfile)
 	s.handle(mux, "POST /api/llm/profiles/reload", perm.Authenticated, s.pgReloadActiveProfile)
@@ -2136,6 +2155,23 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	}
 	if cfg.Format != llm.FormatOpenAI || cfg.MaxTokensField != llm.MaxTokensFieldCompletion {
 		cfg.MaxTokensField = ""
+	}
+	// Claude subscription profiles authenticate with a renewable OAuth token
+	// rather than an API key; flip the mode and load the token when testing a
+	// stored subscription profile (or when the request says so).
+	if stored != nil && stored.AuthMode == "subscription" {
+		cfg.AnthropicSubscription = true
+		cfg.UserAgent = ""
+		if pg := s.pg(nil); pg != nil {
+			if tok, _ := pg.GetLLMOAuthToken(r.Context(), stored.ID); tok != nil {
+				cfg.APIKey = strings.TrimSpace(tok.AccessToken)
+				cfg.AnthropicRefreshToken = tok.RefreshToken
+				cfg.AnthropicTokenExpiresAt = tok.ExpiresAt
+				cfg.AnthropicRefresh = func(ctx context.Context) (string, string, int64, error) {
+					return s.refreshAnthropicSubscription(ctx, stored.ID, tok.RefreshToken)
+				}
+			}
+		}
 	}
 	cfg.ExtraBody = resolveExtraBody(req.ExtraBody, stored,
 		stored != nil && sameLLMCredentialRoute(cfg, stored.Format, stored.BaseURL, stored.Proxy))
@@ -6171,3 +6207,68 @@ func (s *Server) clearTaskTimeoutHandler(w http.ResponseWriter, r *http.Request)
 		"remaining_seconds": 0,
 	})
 }
+
+// refreshAnthropicSubscription exchanges a refresh token for a new access token,
+// persists the result, and returns it.
+func (s *Server) refreshAnthropicSubscription(ctx context.Context, profileID int64, refreshToken string) (string, string, int64, error) {
+	if pg := s.pg(nil); pg != nil {
+		if t, _ := pg.GetLLMOAuthToken(ctx, profileID); t != nil && strings.TrimSpace(t.RefreshToken) != "" {
+			refreshToken = t.RefreshToken
+		}
+	}
+	if strings.TrimSpace(refreshToken) == "" {
+		return "", "", 0, errors.New("no refresh token")
+	}
+	body := map[string]string{
+		"grant_type":    "refresh_token",
+		"refresh_token": refreshToken,
+		"client_id":     anthropicOAuthClientID,
+	}
+	b, _ := json.Marshal(body)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, anthropicOAuthTokenURL, bytes.NewReader(b))
+	if err != nil {
+		return "", "", 0, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "axios/1.7.9")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", "", 0, err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 {
+		return "", "", 0, fmt.Errorf("anthropic refresh failed: %d %s", resp.StatusCode, string(raw))
+	}
+	var v struct {
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+		ExpiresIn    int64  `json:"expires_in"`
+	}
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return "", "", 0, err
+	}
+	if v.AccessToken == "" {
+		return "", "", 0, errors.New("no access token in refresh response")
+	}
+	expiry := time.Now().Add(time.Duration(v.ExpiresIn) * time.Second).UnixMilli()
+	if v.ExpiresIn == 0 {
+		expiry = 0
+	}
+	newRefresh := v.RefreshToken
+	if newRefresh == "" {
+		newRefresh = refreshToken
+	}
+	if pg := s.pg(nil); pg != nil {
+		_ = pg.SaveLLMOAuthToken(ctx, &db.LLMOAuthToken{
+			ProfileID:    profileID,
+			AccessToken:  v.AccessToken,
+			RefreshToken:  newRefresh,
+			ExpiresAt:    expiry,
+		})
+	}
+	return v.AccessToken, newRefresh, expiry, nil
+}
+
+const anthropicOAuthClientID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+const anthropicOAuthTokenURL = "https://platform.claude.com/v1/oauth/token"

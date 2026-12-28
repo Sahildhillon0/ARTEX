@@ -54,3 +54,22 @@ func TestInvalidSettings(t *testing.T) {
 		t.Fatal("cache key forced on unsupported protocol")
 	}
 }
+
+func TestResolveSendsMandatorySessionHeaderWhenOff(t *testing.T) {
+	off := Options{SessionHeaderMode: Off, SessionRecoveryMode: Off, PromptCacheKeyMode: Off}
+	got, err := Resolve("https://opencode.ai/inference/go/openai/v1/chat/completions", "openai", "", off)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.SessionHeader != "x-opencode-session" {
+		t.Fatalf("opencode with header mode off: session header = %q, want x-opencode-session", got.SessionHeader)
+	}
+	// Optional affinity headers stay off when the profile says off.
+	got, err = Resolve("https://openrouter.ai/api/v1/chat/completions", "openai", "", off)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.SessionHeader != "" {
+		t.Fatalf("openrouter with header mode off: session header = %q, want none", got.SessionHeader)
+	}
+}

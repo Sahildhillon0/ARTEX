@@ -22,6 +22,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/llmpolicy"
@@ -41,6 +42,15 @@ type Config struct {
 	Format  llm.Format
 	BaseURL string
 	APIKey  string
+	// AnthropicSubscription enables Claude subscription (OAuth) mode for an
+	// anthropic-format profile: the API key field holds an OAuth access token sent
+	// as Bearer, with Claude Code beta headers, User-Agent, x-app, a ?beta=true
+	// URL and the Claude Code identity system prompt. RefreshToken/TokenExpiresAt
+	// support renewal.
+	AnthropicSubscription  bool
+	AnthropicRefreshToken  string
+	AnthropicTokenExpiresAt int64 // unix milliseconds
+	AnthropicRefresh       func(ctx context.Context) (access, refresh string, expiry int64, err error)
 	Model   string
 	// Proxy routes all LLM requests through the given proxy URL (http/https/socks5,
 	// optionally with user:pass@ credentials). Empty means direct — it does NOT
@@ -306,6 +316,13 @@ func FromEnv() (Config, bool) {
 		if c.BaseURL == "" || c.Model == "" {
 			return Config{}, false
 		}
+	case "anthropic-subscription":
+		c.Format = llm.FormatAnthropic
+		c.AnthropicSubscription = true
+		c.APIKey = anthKey
+		if c.Model == "" {
+			c.Model = "claude-opus-4-8"
+		}
 	default:
 		c.Format = llm.FormatAnthropic
 		c.APIKey = anthKey
@@ -361,6 +378,14 @@ func ConfigFrom(provider, model, baseURL, apiKey, proxy string) Config {
 		c.Format = FormatBedrockGateway
 		// No public-provider defaults: an absent URL, model or token fails closed.
 		c.BaseURL = strings.TrimRight(strings.TrimSuffix(strings.TrimSuffix(c.BaseURL, "/invoke-with-response-stream"), "/invoke"), "/")
+	case "anthropic-subscription":
+		c.Format = llm.FormatAnthropic
+		c.AnthropicSubscription = true
+		// provider appends "/v1/messages".
+		c.BaseURL = strings.TrimRight(strings.TrimSuffix(c.BaseURL, "/v1/messages"), "/")
+		if c.Model == "" {
+			c.Model = "claude-opus-4-8"
+		}
 	default:
 		c.Format = llm.FormatAnthropic
 		// provider appends "/v1/messages".
@@ -480,6 +505,17 @@ func (c Config) NewProvider() (llm.Provider, error) {
 		}
 		client.Transport = extraBodyTransport{base: client.Transport, extraBody: extraBody}
 	}
+	// Claude subscription (OAuth) profiles: rewrite each request as Claude Code does
+	// (Bearer token, beta headers, identity system prompt, ?beta=true URL).
+	if c.AnthropicSubscription {
+		client.Transport = &anthropicSubscriptionTransport{
+			base:         client.Transport,
+			accessToken:  c.APIKey,
+			refreshToken: c.AnthropicRefreshToken,
+			expiresAt:    c.AnthropicTokenExpiresAt,
+			refresh:      c.AnthropicRefresh,
+		}
+	}
 	lc := llm.Config{
 		Format:     wireFormat,
 		BaseURL:    baseURL,
@@ -517,6 +553,17 @@ func (c Config) NewProvider() (llm.Provider, error) {
 		return nil, err
 	}
 	return &affinityProvider{inner: inner}, nil
+}
+
+// digest returns a comparable signature of the config, excluding the non-comparable
+// refresh callback. Used to detect profile changes without comparing func fields.
+func (c Config) Digest() string {
+	return fmt.Sprintf("%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v",
+		c.Format, c.BaseURL, c.APIKey, c.Model, c.Proxy, c.RatePerSecond, c.RatePerMinute,
+		c.ContextWindowK, c.ThinkingType, c.ReasoningEffort, c.Stream, c.RequestTimeout,
+		c.MaxTokens, c.MaxTokensField, c.ExtraBody, c.SessionHeaderKey, c.UserAgent,
+		c.CustomHeaders, c.Retry, c.Options, c.AnthropicSubscription, c.AnthropicRefreshToken,
+		c.AnthropicTokenExpiresAt, c.HTTPTransport, c.RedirectPolicy)
 }
 
 // IsQuotaExhaustedMessage reports explicit balance, billing, credit, or
@@ -598,6 +645,7 @@ func (t extraBodyTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	if err != nil {
 		return nil, err
 	}
+	slog.Info("[artex-sub] request", "method", req.Method, "url", req.URL.String(), "ua", req.Header.Get("User-Agent"), "beta", req.Header.Get("Anthropic-Beta"), "version", req.Header.Get("Anthropic-Version"), "xapp", req.Header.Get("X-App"), "auth", "Bearer ...")
 	return t.base.RoundTrip(req)
 }
 
@@ -969,4 +1017,120 @@ func isToolCallStopReason(stopReason string) bool {
 	default:
 		return false
 	}
+}
+
+// anthropicSubscriptionTransport rewrites Anthropic Messages requests to the form
+// Claude Code uses for a subscription (OAuth) login: Bearer authorization, the
+// OAuth beta flags, Claude Code's User-Agent and x-app, a ?beta=true URL, and
+// the Claude Code identity system prompt as the first system block.
+type anthropicSubscriptionTransport struct {
+	base http.RoundTripper
+
+	mu           sync.Mutex
+	accessToken  string
+	refreshToken string
+	expiresAt    int64 // unix milliseconds
+	refresh      func(ctx context.Context) (access, refresh string, expiry int64, err error)
+}
+
+const anthropicSubscriptionIdentity = "You are Claude Code, Anthropic's official CLI for Claude."
+
+func (t *anthropicSubscriptionTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	// Lazy refresh when the access token is expired.
+	t.mu.Lock()
+	needRefresh := t.expiresAt > 0 && time.Now().UnixMilli() >= t.expiresAt-60000 && t.refresh != nil
+	access := t.accessToken
+	t.mu.Unlock()
+	if needRefresh {
+		newAccess, newRefresh, newExpiry, err := t.refresh(req.Context())
+		if err == nil && newAccess != "" {
+			t.mu.Lock()
+			t.accessToken = newAccess
+			if newRefresh != "" {
+				t.refreshToken = newRefresh
+			}
+			if newExpiry > 0 {
+				t.expiresAt = newExpiry
+			}
+			access = t.accessToken
+			t.mu.Unlock()
+		}
+	}
+
+	// Only rewrite Anthropic Messages requests.
+	if !strings.Contains(req.URL.Path, "/v1/messages") {
+		return t.base.RoundTrip(req)
+	}
+
+	// URL: ensure ?beta=true
+	q := req.URL.Query()
+	if q.Get("beta") != "true" {
+		q.Set("beta", "true")
+		req.URL.RawQuery = q.Encode()
+	}
+
+	// Headers
+	req.Header.Set("Authorization", "Bearer "+access)
+	req.Header.Del("X-Api-Key")
+	req.Header.Set("anthropic-beta", "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14")
+	req.Header.Set("User-Agent", "claude-cli/2.1.325 (external, cli)")
+	req.Header.Set("x-app", "cli")
+	req.Header.Set("anthropic-version", "2023-06-01")
+
+	// Body: prepend identity system block
+	if req.Body != nil && req.Method == http.MethodPost {
+		raw, err := io.ReadAll(req.Body)
+		_ = req.Body.Close()
+		if err == nil && len(raw) > 0 {
+			var body map[string]json.RawMessage
+			if json.Unmarshal(raw, &body) == nil {
+				if sys, ok := body["system"]; ok {
+					var arr []json.RawMessage
+					// system may be a string or an array
+					var asStr string
+					if json.Unmarshal(sys, &asStr) == nil {
+						id := mustMarshal(map[string]string{"type": "text", "text": anthropicSubscriptionIdentity})
+						orig := mustMarshal(map[string]string{"type": "text", "text": asStr})
+						arr = []json.RawMessage{id, orig}
+					} else {
+						var existing []json.RawMessage
+						if json.Unmarshal(sys, &existing) == nil {
+							id := mustMarshal(map[string]string{"type": "text", "text": anthropicSubscriptionIdentity})
+							arr = append([]json.RawMessage{id}, existing...)
+						}
+					}
+					if arr != nil {
+						b, _ := json.Marshal(arr)
+						body["system"] = b
+					}
+				} else {
+					id := mustMarshal(map[string]string{"type": "text", "text": anthropicSubscriptionIdentity})
+					b, _ := json.Marshal([]json.RawMessage{id})
+					body["system"] = b
+				}
+				if merged, err := json.Marshal(body); err == nil {
+					req.Body = io.NopCloser(bytes.NewReader(merged))
+					req.ContentLength = int64(len(merged))
+					req.GetBody = func() (io.ReadCloser, error) {
+						return io.NopCloser(bytes.NewReader(merged)), nil
+					}
+				} else {
+					req.Body = io.NopCloser(bytes.NewReader(raw))
+					req.ContentLength = int64(len(raw))
+					req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(raw)), nil }
+				}
+			} else {
+				req.Body = io.NopCloser(bytes.NewReader(raw))
+				req.ContentLength = int64(len(raw))
+				req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(raw)), nil }
+			}
+		}
+	}
+
+	return t.base.RoundTrip(req)
+}
+
+func mustMarshal(v any) json.RawMessage {
+	b, _ := json.Marshal(v)
+	return b
 }

@@ -1322,6 +1322,8 @@ export type LLMPolicyInput = Pick<
 export interface LLMModelLimits {
   context_window?: number;
   max_output_tokens?: number;
+  // The provider trains on requests sent to this model (OpenCode Go).
+  training?: boolean;
 }
 
 export interface LLMProfile {
@@ -1369,6 +1371,9 @@ export interface LLMProfile {
   session_header_mode?: "auto" | "custom" | "off";
   session_recovery_mode?: "auto" | "off";
   prompt_cache_key_mode?: "auto" | "session" | "off";
+
+  // How an anthropic profile authenticates: "api_key" (default) or "subscription" (Claude subscription OAuth).
+  auth_mode?: "api_key" | "subscription";
 
   // This profile's retry overrides (connect / empty response / same-provider safety window). Empty / all zeros = follow the global policy.
   retry?: LLMRetryOverride;

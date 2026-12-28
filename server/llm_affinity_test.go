@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
@@ -176,7 +177,7 @@ func TestProfileAffinityAPICompatibility(t *testing.T) {
 				t.Fatal("load saved profile")
 			}
 			if tc.status != 200 {
-				if saved != before {
+				if !reflect.DeepEqual(saved, before) {
 					t.Fatal("rejected request changed the profile")
 				}
 				return

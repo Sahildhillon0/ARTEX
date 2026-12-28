@@ -2538,6 +2538,15 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	if p.Format == "anthropic" {
+		if strings.TrimSpace(p.AuthMode) == "" && stored != nil {
+			p.AuthMode = stored.AuthMode
+		}
+		if strings.TrimSpace(p.AuthMode) == "" {
+			p.AuthMode = "api_key"
+		}
+		_ = pg.SetProfileAuthMode(r.Context(), id, p.AuthMode)
+	}
 	// Even a standby edit can change the active failover chain.
 	writeJSON(w, 200, map[string]any{
 		"id":                      id,
@@ -3135,6 +3144,9 @@ func (p sameOriginModelRedirects) CheckRedirect(req *http.Request, via []*http.R
 type modelTokenLimits struct {
 	ContextWindow   int `json:"context_window,omitempty"`
 	MaxOutputTokens int `json:"max_output_tokens,omitempty"`
+	// Training marks a model whose provider trains on the requests it receives
+	// (OpenCode Go's go.training): listed, but the picker warns about it.
+	Training bool `json:"training,omitempty"`
 }
 
 // Keep optional metadata independent of ID decoding. Only accept positive JSON
@@ -3310,6 +3322,7 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 
 	// Try each candidate; return the first that yields a non-empty model list.
 	var lastErr string
+	var rejected *candidate // the last candidate the provider answered 401 for
 	emptyOK := false
 	for i, c := range candidates {
 		if i > 0 && !defaultOllama {
@@ -3340,12 +3353,16 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 			// The status only: echoing the body would let the caller read what
 			// any host this endpoint can reach answers.
 			lastErr = fmt.Sprintf("API returned %d %s (the response body is not shown)", resp.StatusCode, http.StatusText(resp.StatusCode))
+			if resp.StatusCode == http.StatusUnauthorized {
+				rejected = &candidates[i]
+			}
 			continue
 		}
 		// Both OpenAI and Anthropic return {"data": [{"id": "..."},...]}.
 		var parsed struct {
 			Data []struct {
 				ID              string          `json:"id"`
+				Type            string          `json:"type"`
 				ContextWindow   json.RawMessage `json:"context_window"`
 				ContextLength   json.RawMessage `json:"context_length"`
 				MaxOutputTokens json.RawMessage `json:"max_output_tokens"`
@@ -3353,6 +3370,9 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 				// Gateways that follow the models.dev catalogue shape (for example
 				// opencode.ai/inference/go) nest the model's limits under "limit".
 				Limit json.RawMessage `json:"limit"`
+				Go    struct {
+					Training json.RawMessage `json:"training"`
+				} `json:"go"`
 			} `json:"data"`
 		}
 		if err := json.Unmarshal(body, &parsed); err != nil {
@@ -3363,6 +3383,12 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		limits := make(map[string]modelTokenLimits)
 		for _, m := range parsed.Data {
 			if m.ID == "" {
+				continue
+			}
+			// OpenCode Go lists decision/embedding models alongside chat models;
+			// they cannot act as an agent. Models that train on requests stay
+			// listed and are flagged, so the choice is the user's.
+			if m.Type == "decision" || m.Type == "embedding" || m.Type == "embeddings" {
 				continue
 			}
 			models = append(models, m.ID)
@@ -3385,6 +3411,7 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 			l := modelTokenLimits{
 				ContextWindow:   firstTokenCount(m.ContextWindow, m.ContextLength, limit.Context, top.ContextLength),
 				MaxOutputTokens: firstTokenCount(m.MaxOutputTokens, limit.Output, top.MaxCompletionTokens),
+				Training:        string(m.Go.Training) == "true",
 			}
 			if l != (modelTokenLimits{}) {
 				limits[m.ID] = l
@@ -3407,7 +3434,54 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	if lastErr == "" {
 		lastErr = "no model list received"
 	}
+	// OpenCode serves its Go subscription and its pay-as-you-go (Zen) plan from
+	// two routes on one host, each refusing the other plan's key with the same
+	// bare 401. Ask the other route, so the error says which of the two it is.
+	if !emptyOK && rejected != nil {
+		if other, here, there, ok := opencodeSiblingModelsURL(rejected.url); ok {
+			if _, err := guard.validateURL(r.Context(), other, "endpoint"); err == nil {
+				if probe, err := http.NewRequestWithContext(r.Context(), http.MethodGet, other, nil); err == nil {
+					probe.Header = rejected.hdr
+					if resp, err := client.Do(probe); err == nil {
+						_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<20))
+						resp.Body.Close()
+						switch resp.StatusCode {
+						case http.StatusOK:
+							lastErr = fmt.Sprintf("OpenCode refused this key on its %s endpoint (401) but accepts it on its %s endpoint: it is an OpenCode %s key, not a %s key. Paste the key of the %s plan, or point the base URL at the %s endpoint", here, there, there, here, here, there)
+						case http.StatusUnauthorized:
+							lastErr = "OpenCode does not recognise this key on its Go or its Zen endpoint (401 from both): it is incomplete, mistyped or revoked. Copy the whole key again, or create a new one at opencode.ai/console/go (Go) or opencode.ai/console (Zen)"
+						}
+					}
+				}
+			}
+		}
+	}
 	writeJSON(w, 200, map[string]any{"ok": false, "error": lastErr})
+}
+
+// opencodeSiblingModelsURL maps an opencode.ai model-list URL of one plan to
+// the same list on the other plan: Go lives under /inference/go/, pay-as-you-go
+// (Zen) under /inference/. here and there name the plan of modelsURL and of the
+// returned URL. ok is false for any URL that is not an opencode.ai inference route.
+func opencodeSiblingModelsURL(modelsURL string) (other, here, there string, ok bool) {
+	u, err := url.Parse(modelsURL)
+	if err != nil || u.Scheme != "https" || !strings.EqualFold(u.Host, "opencode.ai") {
+		return "", "", "", false
+	}
+	const zenRoot, goRoot = "/inference/", "/inference/go/"
+	sibling := *u
+	switch {
+	case strings.HasPrefix(u.Path, goRoot):
+		sibling.Path = zenRoot + strings.TrimPrefix(u.Path, goRoot)
+		here, there = "Go", "Zen"
+	case strings.HasPrefix(u.Path, zenRoot):
+		sibling.Path = goRoot + strings.TrimPrefix(u.Path, zenRoot)
+		here, there = "Zen", "Go"
+	default:
+		return "", "", "", false
+	}
+	sibling.RawPath = ""
+	return sibling.String(), here, there, true
 }
 
 // --- prompt template helpers (Go text/template + catalog whitelist) ---

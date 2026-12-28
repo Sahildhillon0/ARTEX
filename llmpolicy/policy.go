@@ -93,6 +93,10 @@ var endpoints = []endpoint{
 	{"openai", "api.openai.com", "/v1", "openai|openai-responses", "", false, false},
 }
 
+// mandatorySessionHeader names the platforms whose endpoints reject a
+// generation request that lacks the session header.
+var mandatorySessionHeader = map[string]bool{"opencode": true}
+
 // Resolve uses parsed hostnames and path segment boundaries. Unknown endpoints
 // receive no automatic hints. Explicit options still support private gateways.
 func Resolve(rawURL, format, header string, options Options) (Policy, error) {
@@ -124,6 +128,12 @@ func Resolve(rawURL, format, header string, options Options) (Policy, error) {
 	}
 	if best >= 0 {
 		p.Platform = matched.platform
+	}
+	// A platform that refuses every request without its session header (OpenCode
+	// answers 400 MissingSessionID) gets it even when the profile says off: off
+	// there cannot mean anything but a profile that never works.
+	if o.SessionHeaderMode == Off && best >= 0 && mandatorySessionHeader[matched.platform] {
+		p.SessionHeader, p.HeaderSource = matched.header, Auto
 	}
 	switch o.SessionHeaderMode {
 	case Auto:

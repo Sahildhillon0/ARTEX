@@ -96,6 +96,7 @@ const MAX_TOKENS_FIELD_HINTS: Record<string, string> = {
   ollama: t("Only selectable for the openai format. Ollama's field name is fixed as max_tokens."),
 };
 const OLLAMA_DEFAULT_BASE_URL = "http://127.0.0.1:11434/v1";
+const OPENCODE_GO_URL = "https://opencode.ai/inference/go/openai/v1";
 const EFFORT_LEVELS: { value: string; label: string }[] = [
   { value: NONE, label: t("Not sent (default)") },
   { value: "low", label: "low" },
@@ -433,6 +434,10 @@ function ProfileSheet({
     createProfileSheetState(profileFormOf(null), ""),
   );
   const { form, keyHint } = state;
+  const [oauthState, setOauthState] = React.useState<string | null>(null);
+  const [oauthCode, setOauthCode] = React.useState("");
+  const [oauthBusy, setOauthBusy] = React.useState(false);
+  const [oauthMode, setOauthMode] = React.useState<"subscription" | "console">("subscription");
   // Memory-only: credentials are never persisted to browser storage.
   const draft = React.useRef<ProfileForm | null>(null);
   const {
@@ -467,7 +472,8 @@ function ProfileSheet({
   const { items: models, open: modelsOpen, query: modelQuery } = state.models;
   const windowInfo = profileWindow(form);
   const { cw } = windowInfo;
-  const needsBaseUrl = compatPreset || catalogNeedsBaseUrl(form);
+  const opencodeGoPreset = baseUrl.trim() === OPENCODE_GO_URL;
+  const needsBaseUrl = compatPreset || opencodeGoPreset || catalogNeedsBaseUrl(form);
   const missingBaseUrl = openAICompatiblePresetMissingBaseURL(needsBaseUrl, baseUrl);
 
   const setField = (patch: Partial<Omit<ProfileForm, "customHeaders" | "clearCustomHeaders">>) =>
@@ -550,6 +556,23 @@ function ProfileSheet({
     if (!silent) dispatch({ type: "modelsLoadStarted" });
     modelsRequest.mutate({ revision: route.id, silent });
   }
+
+  // When a key is pasted for OpenCode Go (or a custom OpenAI-compatible endpoint),
+  // fetch the model list automatically so the user can pick a model right away.
+  // Only once per distinct key/route: a rejected key must not retry in a loop.
+  const loadModelsRef = React.useRef(loadModels);
+  loadModelsRef.current = loadModels;
+  const autoFetchedKey = React.useRef("");
+  const routeKey = `${format}|${baseUrl}|${proxy}|${apiKey.trim()}`;
+  React.useEffect(() => {
+    if (!open || !opencodeGoPreset || !apiKey.trim() || missingBaseUrl || models.length || loadingModels) return;
+    if (autoFetchedKey.current === routeKey) return;
+    const timer = window.setTimeout(() => {
+      autoFetchedKey.current = routeKey;
+      loadModelsRef.current(false);
+    }, 500);
+    return () => window.clearTimeout(timer);
+  }, [open, opencodeGoPreset, apiKey, missingBaseUrl, models.length, loadingModels, routeKey]);
 
   const testRequest = useMutation({
     mutationFn: ({ requestExtraBody, timeout }: { requestExtraBody: string; revision: symbol; timeout: number }) =>
@@ -1218,15 +1241,24 @@ function ProfileSheet({
             <div className="grid gap-2">
               <Label htmlFor="p-format">{t("Format")}</Label>
               <Select
-                value={compatPreset ? OPENAI_COMPATIBLE_PRESET : format}
+                value={opencodeGoPreset ? "opencode-go" : (compatPreset ? OPENAI_COMPATIBLE_PRESET : format)}
                 onValueChange={(v) => {
                   // The preset is not a wire format: it selects openai and is
                   // remembered only for the placeholder and the hint below.
                   const preset = v === OPENAI_COMPATIBLE_PRESET;
-                  dispatch({
-                    type: "formFieldChanged",
-                    patch: { compatPreset: preset, format: preset ? "openai" : (v as ProfileFormat) },
-                  });
+                  const opencodeGo = v === "opencode-go";
+                  const patch: Record<string, unknown> = {
+                    compatPreset: preset,
+                    format: preset || opencodeGo ? "openai" : (v as ProfileFormat),
+                  };
+                  if (opencodeGo) {
+                    patch.baseUrl = OPENCODE_GO_URL;
+                    // Go refuses a chat request without its x-opencode-session header.
+                    patch.sessionHeaderMode = "auto";
+                  }
+                  // Leaving the OpenCode Go preset: its URL would keep it selected.
+                  else if (opencodeGoPreset) patch.baseUrl = "";
+                  dispatch({ type: "formFieldChanged", patch } as never);
                 }}
               >
                 <SelectTrigger id="p-format">
@@ -1237,6 +1269,7 @@ function ProfileSheet({
                   <SelectItem value="openai">OpenAI (Chat Completions)</SelectItem>
                   <SelectItem value="openai-responses">OpenAI (Responses API)</SelectItem>
                   <SelectItem value={OPENAI_COMPATIBLE_PRESET}>Custom OpenAI-compatible</SelectItem>
+                  <SelectItem value="opencode-go">OpenCode Go (opencode.ai)</SelectItem>
                   <SelectItem value="ollama">{t("Ollama (local, no key needed)")}</SelectItem>
                   <SelectItem value="bedrock-gateway">Bedrock gateway</SelectItem>
                 </SelectContent>
@@ -1302,6 +1335,11 @@ function ProfileSheet({
                                 {t("Context: {size}", { size: state.models.limits[m].context_window })}
                               </span>
                             )}
+                            {state.models.limits?.[m]?.training && (
+                              <span className="ms-2 text-amber-600 dark:text-amber-400">
+                                {t("trains on your requests")}
+                              </span>
+                            )}
                           </button>
                         ))
                       )}
@@ -1339,12 +1377,111 @@ function ProfileSheet({
                 </div>
               );
             })()}
+            {opencodeGoPreset && (
+              <p className="text-muted-foreground text-xs">
+                {t("Needs a Go subscription key from opencode.ai/console/go. A pay-as-you-go (Zen) key is refused here with 401.")}
+              </p>
+            )}
             {compatPreset && (
               <p className="text-muted-foreground text-xs">
                 {t("Enter the OpenAI-compatible base URL from your provider or gateway, usually ending in /v1.")}
               </p>
             )}
           </div>
+
+          {format === "anthropic" && (
+            <div className="grid gap-2 rounded-lg border p-3">
+              <Label className="text-sm">{t("Sign in with Claude (subscription or Console)")}</Label>
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={oauthBusy}
+                  onClick={async () => {
+                    setOauthMode("subscription");
+                    setOauthBusy(true);
+                    try {
+                      const r = await api.startAnthropicOAuth("subscription");
+                      setOauthState(r.state);
+                      window.open(r.auth_url, "_blank", "noopener");
+                    } catch (e) {
+                      toast.error((e as Error).message);
+                    } finally {
+                      setOauthBusy(false);
+                    }
+                  }}
+                >
+                  {oauthBusy ? <Loader2Icon className="animate-spin" /> : null}
+                  {t("Claude subscription (Pro/Max)")}
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={oauthBusy}
+                  onClick={async () => {
+                    setOauthMode("console");
+                    setOauthBusy(true);
+                    try {
+                      const r = await api.startAnthropicOAuth("console");
+                      setOauthState(r.state);
+                      window.open(r.auth_url, "_blank", "noopener");
+                    } catch (e) {
+                      toast.error((e as Error).message);
+                    } finally {
+                      setOauthBusy(false);
+                    }
+                  }}
+                >
+                  {t("Console (create API key)")}
+                </Button>
+              </div>
+              {oauthState && (
+                <div className="grid gap-2">
+                  <Input
+                    placeholder={t("Paste the code Anthropic showed (code#state)")}
+                    value={oauthCode}
+                    onChange={(e) => setOauthCode(e.target.value)}
+                    autoComplete="off"
+                    spellCheck={false}
+                  />
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={oauthBusy || !oauthCode.trim()}
+                    onClick={async () => {
+                      setOauthBusy(true);
+                      try {
+                        const r = await api.finishAnthropicOAuth({
+                          state: oauthState,
+                          code: oauthCode.trim(),
+                          profile_id: profile ? Number(profile.id) : undefined,
+                          name: name.trim() || undefined,
+                          model: model.trim() || undefined,
+                        });
+                        toast.success(t("Signed in ({mode})", { mode: r.mode }));
+                        setOauthState(null);
+                        setOauthCode("");
+                        onSaved(String(r.profile_id));
+                        onOpenChange(false);
+                      } catch (e) {
+                        toast.error((e as Error).message);
+                      } finally {
+                        setOauthBusy(false);
+                      }
+                    }}
+                  >
+                    {oauthBusy ? <Loader2Icon className="animate-spin" /> : null}
+                    {t("Finish sign-in")}
+                  </Button>
+                </div>
+              )}
+              <p className="text-muted-foreground text-xs">
+                {t("Opens a browser to approve; paste back the code it shows. Subscription sign-in stores a renewable token; Console sign-in creates a permanent API key.")}
+              </p>
+            </div>
+          )}
 
           <div className="grid gap-2">
             <Label htmlFor="p-api-key">{keyLabel}</Label>
@@ -1354,6 +1491,12 @@ function ProfileSheet({
               placeholder={keyPlaceholder}
               value={apiKey}
               onChange={(e) => dispatch({ type: "formFieldChanged", patch: { apiKey: e.target.value } })}
+              onBlur={() => {
+                if (apiKey.trim() && !models.length && !loadingModels && format !== "bedrock-gateway") {
+                  autoFetchedKey.current = `${format}|${baseUrl}|${proxy}|${apiKey.trim()}`;
+                  loadModels(false);
+                }
+              }}
               // A masked field with no autocomplete hint looks like this site's
               // login password: password managers fill it and Save persists the
               // wrong secret over the stored key. new-password keeps them out.

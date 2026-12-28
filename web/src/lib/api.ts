@@ -1509,6 +1509,10 @@ export const api = {
   deleteLLMProfile: (id: string) => del<{ deleted: number }>(`/llm/profiles/${id}`),
   activateLLMProfile: (id: string) => post<ProfileReload & { ok: boolean }>("/llm/profiles/active", { id: Number(id) }),
   reloadActiveLLMProfile: () => post<ProfileReload>("/llm/profiles/reload"),
+  startAnthropicOAuth: (mode: "subscription" | "console" = "subscription") =>
+    post<{ auth_url: string; state: string; mode: string }>("/llm/oauth/anthropic/start", { mode }),
+  finishAnthropicOAuth: (p: { state: string; code: string; profile_id?: number; name?: string; model?: string }) =>
+    post<{ profile_id: number; mode: string }>("/llm/oauth/anthropic/finish", p),
   // The pool chain's actual order + each profile's breaker state.
   llmPool: () => get<LLMPoolStatus>("/llm/pool"),
   // Clear the breaker so the next call retries this profile immediately; no id = clear all.
